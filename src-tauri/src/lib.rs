@@ -1,6 +1,7 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::{ColorType, ImageReader};
@@ -128,9 +129,11 @@ fn sorted_dir_paths(path: &Path) -> Result<Vec<PathBuf>, String> {
     let mut entries = fs::read_dir(path)
         .map_err(|e| format!("Failed to read directory {}: {}", path.display(), e))?
         .map(|entry| {
-            entry
-                .map(|value| value.path())
-                .map_err(|e| format!("Failed to read directory entry in {}: {}", path.display(), e))
+            let value = entry.map_err(|e| format!("Failed to read directory entry in {}: {}", path.display(), e))?;
+            if value.file_type().map_err(|e| e.to_string())?.is_symlink() {
+                return Err(format!("Les liens symboliques et jonctions sont interdits: {}", value.path().display()));
+            }
+            Ok(value.path())
         })
         .collect::<Result<Vec<_>, _>>()?;
 
@@ -339,15 +342,185 @@ struct CopyPlanEntry {
     size: u64,
 }
 
-#[derive(Clone)]
-struct ExistingExportEntry {
-    path: PathBuf,
-    size: u64,
-}
-
 const WORKSPACE_DIR_NAME: &str = "import";
 const TEMP_WORKSPACE_DIR_NAME: &str = "import.tmp";
 const WORKSPACE_PROGRESS_EVENT: &str = "workspace-progress";
+const MANIFEST_FILE_NAME: &str = ".merlin-manifest.json";
+const MAX_PLAYLIST_BYTES: usize = 152 * 65_535;
+const MAX_ASSET_BYTES: u64 = 512 * 1024 * 1024;
+
+fn safe_file_name(file_name: &str) -> Result<(), String> {
+    let path = Path::new(file_name);
+    if file_name.trim().is_empty()
+        || path.components().count() != 1
+        || path.file_name().and_then(|name| name.to_str()) != Some(file_name)
+        || file_name == "."
+        || file_name == ".."
+        || file_name.ends_with('.')
+        || file_name.ends_with(' ')
+        || file_name.chars().any(|character| {
+            character.is_control() || "<>:\"/\\|?*".contains(character)
+        })
+    {
+        return Err(format!("Nom de fichier interdit: {}", file_name));
+    }
+
+    let stem = file_name.split('.').next().unwrap_or_default().to_ascii_uppercase();
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "COM1" | "COM2" | "COM3" | "COM4" | "LPT1" | "LPT2" | "LPT3") {
+        return Err(format!("Nom de fichier réservé: {}", file_name));
+    }
+
+    Ok(())
+}
+
+fn reject_system_path(path: &Path) -> Result<(), String> {
+    let canonical = fs::canonicalize(path)
+        .map_err(|e| format!("Impossible de normaliser le chemin {}: {}", path.display(), e))?;
+
+    #[cfg(windows)]
+    {
+        if canonical.parent().is_none() {
+            let system_root = std::env::var_os("SystemDrive")
+                .map(PathBuf::from)
+                .and_then(|drive| fs::canonicalize(drive.join("\\")).ok());
+            if system_root.as_ref() == Some(&canonical) {
+                return Err("La racine du disque système ne peut pas être utilisée comme destination.".to_string());
+            }
+        }
+        let normalized = canonical.to_string_lossy().to_ascii_lowercase();
+        for variable in ["WINDIR", "ProgramFiles", "ProgramFiles(x86)"] {
+            if let Some(value) = std::env::var_os(variable) {
+                let protected = fs::canonicalize(PathBuf::from(value))
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_ascii_lowercase();
+                if !protected.is_empty() && (normalized == protected || normalized.starts_with(&(protected + "\\"))) {
+                    return Err("Un répertoire système ne peut pas être modifié.".to_string());
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        if canonical == Path::new("/")
+            || ["/System", "/private", "/usr", "/bin", "/sbin", "/etc", "/var"]
+                .iter()
+                .any(|protected| canonical == Path::new(protected) || canonical.starts_with(protected))
+        {
+            return Err("Un répertoire système ne peut pas être modifié.".to_string());
+        }
+    }
+
+    Ok(())
+}
+
+fn canonical_directory(path: &Path, label: &str) -> Result<PathBuf, String> {
+    let canonical = fs::canonicalize(path)
+        .map_err(|e| format!("{} invalide ({}): {}", label, path.display(), e))?;
+    if !canonical.is_dir() {
+        return Err(format!("{} n'est pas un répertoire: {}", label, canonical.display()));
+    }
+    reject_system_path(&canonical)?;
+    Ok(canonical)
+}
+
+fn ensure_path_within(root: &Path, candidate: &Path, label: &str) -> Result<PathBuf, String> {
+    let root = canonical_directory(root, "Racine autorisée")?;
+    if fs::symlink_metadata(candidate)
+        .map(|metadata| metadata.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(format!("Lien symbolique interdit: {}", candidate.display()));
+    }
+    let candidate = fs::canonicalize(candidate)
+        .map_err(|e| format!("{} invalide ({}): {}", label, candidate.display(), e))?;
+    if !candidate.starts_with(&root) {
+        return Err(format!("{} sort du répertoire autorisé: {}", label, candidate.display()));
+    }
+    Ok(candidate)
+}
+
+fn ensure_workspace_file(app: &AppHandle, path: &str, expected_name: Option<&str>) -> Result<PathBuf, String> {
+    let root = workspace_root(app)?;
+    let candidate = ensure_path_within(&root, Path::new(path), "Chemin de workspace")?;
+    if !candidate.is_file() {
+        return Err(format!("Le chemin n'est pas un fichier: {}", candidate.display()));
+    }
+    if let Some(expected_name) = expected_name {
+        if candidate.file_name().and_then(|name| name.to_str()) != Some(expected_name) {
+            return Err(format!("Le fichier attendu est {}.", expected_name));
+        }
+    }
+    Ok(candidate)
+}
+
+fn validate_playlist_bytes(data: &[u8]) -> Result<(), String> {
+    const RECORD_SIZE: usize = 152;
+    if data.is_empty() || data.len() > MAX_PLAYLIST_BYTES || data.len() % RECORD_SIZE != 0 {
+        return Err("playlist.bin a une taille invalide.".to_string());
+    }
+
+    let mut ids = std::collections::HashSet::new();
+    let mut parents = Vec::new();
+    for (index, record) in data.chunks_exact(RECORD_SIZE).enumerate() {
+        let read_u16 = |offset: usize| u16::from_le_bytes([record[offset], record[offset + 1]]);
+        let id = read_u16(0);
+        let parent_id = read_u16(2);
+        let item_type = read_u16(10);
+        if id == 0 || !ids.insert(id) {
+            return Err(format!("ID dupliqué ou nul dans playlist.bin à l'enregistrement {}.", index));
+        }
+        if !matches!(item_type, 1 | 2 | 4 | 10 | 36) {
+            return Err(format!("Type Merlin inconnu dans playlist.bin: {}.", item_type));
+        }
+
+        let uuid_length = record[20] as usize;
+        if uuid_length > 64 || std::str::from_utf8(&record[21..21 + uuid_length]).is_err() {
+            return Err(format!("UUID invalide dans playlist.bin à l'enregistrement {}.", index));
+        }
+        let title_length = record[85] as usize;
+        if title_length > 66 || std::str::from_utf8(&record[86..86 + title_length]).is_err() {
+            return Err(format!("Titre invalide dans playlist.bin à l'enregistrement {}.", index));
+        }
+
+        if item_type == 1 {
+            if parent_id != 0 || uuid_length != 0 {
+                return Err("L'enregistrement racine de playlist.bin est invalide.".to_string());
+            }
+        } else if uuid_length != 36 || !is_uuid(&record[21..21 + uuid_length]) {
+            return Err(format!("UUID Merlin invalide à l'enregistrement {}.", index));
+        }
+        parents.push((id, parent_id));
+    }
+
+    if !parents.iter().any(|(id, parent)| *id == 1 && *parent == 0) {
+        return Err("playlist.bin ne contient pas de racine Merlin valide.".to_string());
+    }
+    for (_, parent) in &parents {
+        if *parent != 0 && !ids.contains(parent) {
+            return Err("playlist.bin référence un parent absent.".to_string());
+        }
+    }
+    for (id, _) in &parents {
+        let mut current = *id;
+        let mut visited = std::collections::HashSet::new();
+        while current != 0 {
+            if !visited.insert(current) {
+                return Err("playlist.bin contient un cycle de parents.".to_string());
+            }
+            current = parents.iter().find(|(candidate, _)| candidate == &current).map(|(_, parent)| *parent).unwrap_or(0);
+        }
+    }
+    Ok(())
+}
+
+fn is_uuid(bytes: &[u8]) -> bool {
+    bytes.iter().enumerate().all(|(index, byte)| {
+        let is_hex = byte.is_ascii_digit() || (b'a'..=b'f').contains(byte) || (b'A'..=b'F').contains(byte);
+        matches!(index, 8 | 13 | 18 | 23) && *byte == b'-' || !matches!(index, 8 | 13 | 18 | 23) && is_hex
+    })
+}
 
 fn workspace_root(app: &AppHandle) -> Result<PathBuf, String> {
     app.path()
@@ -437,6 +610,7 @@ fn available_bytes(path: &Path) -> Result<u64, String> {
 }
 
 fn export_entries(workspace: &Path, asset_paths: Vec<String>) -> Result<Vec<CopyPlanEntry>, String> {
+    let workspace = canonical_directory(workspace, "Workspace")?;
     let mut entries = Vec::new();
 
     if workspace.exists() {
@@ -476,11 +650,7 @@ fn export_entries(workspace: &Path, asset_paths: Vec<String>) -> Result<Vec<Copy
     }
 
     for asset_path in unique_assets {
-        let source = PathBuf::from(&asset_path);
-        if !source.exists() {
-            continue;
-        }
-
+        let source = ensure_path_within(&workspace, Path::new(&asset_path), "Asset")?;
         let metadata = source
             .metadata()
             .map_err(|e| format!("Failed to read metadata for {}: {}", source.display(), e))?;
@@ -493,12 +663,26 @@ fn export_entries(workspace: &Path, asset_paths: Vec<String>) -> Result<Vec<Copy
             .file_name()
             .ok_or_else(|| format!("Invalid asset path: {}", source.display()))?
             .to_os_string();
+        let file_name = file_name
+            .to_str()
+            .ok_or_else(|| format!("Nom de fichier non UTF-8: {}", source.display()))?;
+        safe_file_name(file_name)?;
+        if metadata.len() > MAX_ASSET_BYTES {
+            return Err(format!("Asset trop volumineux: {}", source.display()));
+        }
 
         entries.push(CopyPlanEntry {
             relative: PathBuf::from(file_name),
             source,
             size: metadata.len(),
         });
+    }
+
+    let mut names = std::collections::HashSet::new();
+    for entry in &entries {
+        if !names.insert(entry.relative.clone()) {
+            return Err(format!("Deux fichiers d'export portent le même nom: {}", entry.relative.display()));
+        }
     }
 
     Ok(entries)
@@ -514,61 +698,93 @@ fn required_export_bytes(workspace: &Path, playlist_size: u64, asset_paths: Vec<
     )
 }
 
-fn is_previous_export_file(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .map(|name| name.eq_ignore_ascii_case("playlist.bin"))
-        .unwrap_or(false)
-        || matches!(
-            lowercase_extension(path).as_deref(),
-            Some("mp3" | "jpg" | "jpeg" | "png" | "bmp" | "webp" | "cfg")
-        )
+fn manifest_path(destination: &Path) -> PathBuf {
+    destination.join(MANIFEST_FILE_NAME)
 }
 
-fn previous_export_entries(destination: &Path) -> Result<Vec<ExistingExportEntry>, String> {
-    if !destination.exists() || !destination.is_dir() {
+fn read_manifest(destination: &Path) -> Result<Vec<String>, String> {
+    let path = manifest_path(destination);
+    if !path.exists() {
         return Ok(Vec::new());
     }
+    let data = fs::read(&path).map_err(|e| format!("Impossible de lire le manifeste Merlin: {}", e))?;
+    let names: Vec<String> = serde_json::from_slice(&data)
+        .map_err(|e| format!("Manifeste Merlin invalide: {}", e))?;
+    for name in &names {
+        safe_file_name(name)?;
+    }
+    Ok(names)
+}
 
-    let mut entries = Vec::new();
-
-    for entry in fs::read_dir(destination)
-        .map_err(|e| format!("Failed to read directory {}: {}", destination.display(), e))?
-    {
-        let entry = entry.map_err(|e| format!("Failed to inspect directory entry: {}", e))?;
-        let path = entry.path();
-        let metadata = entry
-            .metadata()
-            .map_err(|e| format!("Failed to read metadata for {}: {}", path.display(), e))?;
-
-        if !metadata.is_file() || !is_previous_export_file(&path) {
-            continue;
+fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
+    let parent = path.parent().ok_or_else(|| format!("Chemin sans parent: {}", path.display()))?;
+    ensure_dir(parent)?;
+    let suffix = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let file_name = path.file_name().ok_or_else(|| format!("Chemin sans nom: {}", path.display()))?;
+    let temporary = parent.join(format!(".{}.tmp-{}", file_name.to_string_lossy(), suffix));
+    fs::write(&temporary, data).map_err(|e| format!("Écriture temporaire impossible: {}", e))?;
+    let result = fs::rename(&temporary, path).or_else(|_| {
+        if path.exists() {
+            fs::remove_file(path)?;
         }
-
-        entries.push(ExistingExportEntry {
-            path,
-            size: metadata.len(),
-        });
+        fs::rename(&temporary, path)
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
     }
-
-    Ok(entries)
+    result.map_err(|e| format!("Remplacement atomique impossible pour {}: {}", path.display(), e))
 }
 
-fn reclaimable_export_bytes(destination: &Path) -> Result<u64, String> {
-    Ok(previous_export_entries(destination)?
-        .iter()
-        .map(|entry| entry.size)
-        .sum())
+fn copy_directory_recursive(source: &Path, destination: &Path) -> Result<(), String> {
+    ensure_dir(destination)?;
+    for entry in fs::read_dir(source).map_err(|e| format!("Impossible de lire {}: {}", source.display(), e))? {
+        let entry = entry.map_err(|e| format!("Entrée illisible: {}", e))?;
+        let source_path = entry.path();
+        if entry.file_type().map_err(|e| e.to_string())?.is_symlink() {
+            return Err(format!("Lien symbolique ou jonction interdit: {}", source_path.display()));
+        }
+        let destination_path = destination.join(entry.file_name());
+        if source_path.is_dir() {
+            copy_directory_recursive(&source_path, &destination_path)?;
+        } else if source_path.is_file() {
+            fs::copy(&source_path, &destination_path)
+                .map_err(|e| format!("Sauvegarde impossible pour {}: {}", source_path.display(), e))?;
+        }
+    }
+    Ok(())
 }
 
-fn clear_previous_export_content(destination: &Path) -> Result<u64, String> {
-    let entries = previous_export_entries(destination)?;
+fn unique_sibling(destination: &Path, prefix: &str) -> Result<PathBuf, String> {
+    let parent = destination.parent().ok_or_else(|| "Destination sans parent.".to_string())?;
+    let name = destination.file_name().and_then(|name| name.to_str()).ok_or_else(|| "Destination non UTF-8.".to_string())?;
+    let suffix = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    Ok(parent.join(format!(".{}-{}-{}", name, prefix, suffix)))
+}
 
-    for entry in &entries {
-        clear_path(&entry.path)?;
+fn backup_directory(destination: &Path) -> Result<PathBuf, String> {
+    let backup = unique_sibling(destination, "merlin-backup")?;
+    copy_directory_recursive(destination, &backup)?;
+    Ok(backup)
+}
+
+fn restore_directory(destination: &Path, backup: &Path) -> Result<(), String> {
+    clear_path(destination)?;
+    copy_directory_recursive(backup, destination)
+}
+
+fn destination_is_merlin(destination: &Path) -> Result<(), String> {
+    let destination = canonical_directory(destination, "Destination")?;
+    let playlist = destination.join("playlist.bin");
+    if playlist.exists() {
+        if fs::symlink_metadata(&playlist).map_err(|e| e.to_string())?.file_type().is_symlink() {
+            return Err("playlist.bin ne doit pas être un lien symbolique ou une jonction.".to_string());
+        }
+        let data = fs::read(&playlist).map_err(|e| format!("Impossible de lire playlist.bin: {}", e))?;
+        validate_playlist_bytes(&data)?;
+    } else if dir_has_entries(&destination)? {
+        return Err("La destination n'est pas une carte Merlin reconnue: playlist.bin absent.".to_string());
     }
-
-    Ok(entries.iter().map(|entry| entry.size).sum())
+    Ok(())
 }
 
 fn clear_path(path: &Path) -> Result<(), String> {
@@ -617,6 +833,13 @@ fn collect_files_recursive(root: &Path, current: &Path, entries: &mut Vec<CopyPl
     for entry in read_dir {
         let entry = entry.map_err(|e| format!("Failed to inspect directory entry: {}", e))?;
         let path = entry.path();
+        if entry
+            .file_type()
+            .map_err(|e| format!("Failed to inspect file type {}: {}", path.display(), e))?
+            .is_symlink()
+        {
+            return Err(format!("Les liens symboliques et jonctions sont interdits: {}", path.display()));
+        }
         let metadata = entry
             .metadata()
             .map_err(|e| format!("Failed to read metadata for {}: {}", path.display(), e))?;
@@ -640,6 +863,17 @@ fn collect_files_recursive(root: &Path, current: &Path, entries: &mut Vec<CopyPl
                 .map_err(|e| format!("Failed to compute relative path for {}: {}", path.display(), e))?
                 .to_path_buf();
             let relative = normalize_image_relative_path(&relative);
+            if relative.components().any(|component| !matches!(component, std::path::Component::Normal(_))) {
+                return Err(format!("Chemin relatif interdit: {}", relative.display()));
+            }
+            for component in relative.components() {
+                if let std::path::Component::Normal(name) = component {
+                    safe_file_name(name.to_str().ok_or_else(|| format!("Nom non UTF-8: {}", path.display()))?)?;
+                }
+            }
+            if metadata.len() > MAX_ASSET_BYTES {
+                return Err(format!("Fichier importé trop volumineux: {}", path.display()));
+            }
 
             entries.push(CopyPlanEntry {
                 source: path,
@@ -669,10 +903,7 @@ fn emit_progress(app: &AppHandle, progress: &WorkspaceProgress) -> Result<(), St
 
 fn perform_import_workspace(app: AppHandle, source_dir: String) -> Result<WorkspaceTransferResult, String> {
     println!("[progress][backend] import worker started source={}", source_dir);
-    let source_root = PathBuf::from(&source_dir);
-    if !source_root.is_dir() {
-        return Err(format!("Source directory does not exist: {}", source_root.display()));
-    }
+    let source_root = canonical_directory(Path::new(&source_dir), "Dossier source")?;
 
     let source_playlist = source_root.join("playlist.bin");
     if !source_playlist.exists() {
@@ -695,6 +926,12 @@ fn perform_import_workspace(app: AppHandle, source_dir: String) -> Result<Worksp
     );
     let entries = collect_files(&source_root)?;
     let mut entries = entries;
+    let mut relative_names = std::collections::HashSet::new();
+    for entry in &entries {
+        if !relative_names.insert(entry.relative.clone()) {
+            return Err(format!("Deux fichiers importés produisent le même nom: {}", entry.relative.display()));
+        }
+    }
 
     if !entries.iter().any(|entry| entry.relative == PathBuf::from("playlist.bin")) {
         let metadata = source_playlist
@@ -746,41 +983,86 @@ fn perform_import_workspace(app: AppHandle, source_dir: String) -> Result<Worksp
 
 fn perform_export_workspace(app: AppHandle, request: ExportWorkspaceRequest) -> Result<WorkspaceTransferResult, String> {
     let workspace = workspace_root(&app)?;
-    let destination = PathBuf::from(&request.destination_dir);
-
-    ensure_dir(&destination)?;
+    let destination_input = PathBuf::from(&request.destination_dir);
+    ensure_dir(&destination_input)?;
+    let destination = canonical_directory(&destination_input, "Destination d'export")?;
+    destination_is_merlin(&destination)?;
+    validate_playlist_bytes(&request.playlist_data)?;
 
     let required_bytes = required_export_bytes(&workspace, request.playlist_data.len() as u64, request.asset_paths.clone())?;
     let available_before_cleanup = available_bytes(&destination)?;
-    let reclaimable_bytes = reclaimable_export_bytes(&destination)?;
-    let effective_available_bytes = available_before_cleanup.saturating_add(reclaimable_bytes);
-
-    if effective_available_bytes < required_bytes {
+    if available_before_cleanup < required_bytes {
         return Err(format!(
             "Espace insuffisant sur le volume de destination (requis: {} octets, disponible: {} octets).",
             required_bytes,
-            effective_available_bytes
+            available_before_cleanup
         ));
     }
-
-    clear_previous_export_content(&destination)?;
-
-    let available_after_cleanup = available_bytes(&destination)?;
-    if available_after_cleanup < required_bytes {
-        return Err(format!(
-            "Espace insuffisant sur le volume de destination (requis: {} octets, disponible: {} octets).",
-            required_bytes,
-            available_after_cleanup
-        ));
-    }
-
-    let playlist_path = destination.join("playlist.bin");
-    fs::write(&playlist_path, request.playlist_data)
-        .map_err(|e| format!("Failed to write playlist.bin: {}", e))?;
 
     let entries = export_entries(&workspace, request.asset_paths)?;
+    let old_manifest = read_manifest(&destination)?;
+    let staging = unique_sibling(&destination, "merlin-staging")?;
+    ensure_dir(&staging)?;
+    let staging_result = (|| -> Result<(), String> {
+        copy_plan_to_dir(&app, "export", &entries, &staging)?;
+        write_atomic(&staging.join("playlist.bin"), &request.playlist_data)?;
+        let mut manifest = vec!["playlist.bin".to_string()];
+        manifest.extend(entries.iter().map(|entry| entry.relative.to_string_lossy().to_string()));
+        manifest.sort();
+        manifest.dedup();
+        write_atomic(
+            &staging.join(MANIFEST_FILE_NAME),
+            &serde_json::to_vec_pretty(&manifest).map_err(|e| format!("Manifeste impossible à créer: {}", e))?,
+        )?;
+        Ok(())
+    })();
+    if let Err(error) = staging_result {
+        let _ = clear_path(&staging);
+        return Err(error);
+    }
 
-    let (total_files, total_bytes) = copy_plan_to_dir(&app, "export", &entries, &destination)?;
+    let backup = backup_directory(&destination)?;
+    let new_manifest = read_manifest(&staging)?;
+    let commit_result = (|| -> Result<(), String> {
+        for old_name in &old_manifest {
+            if !new_manifest.contains(old_name) && old_name != MANIFEST_FILE_NAME {
+                let old_path = destination.join(old_name);
+                if old_path.exists() {
+                    clear_path(&old_path)?;
+                }
+            }
+        }
+
+        for name in &new_manifest {
+            safe_file_name(name)?;
+            let source = staging.join(name);
+            let target = destination.join(name);
+            if target.exists() && !old_manifest.contains(name) && name != "playlist.bin" && name != MANIFEST_FILE_NAME {
+                return Err(format!("Le fichier existant n'est pas géré par Merlin: {}", target.display()));
+            }
+            fs::rename(&source, &target).or_else(|_| {
+                if target.exists() {
+                    fs::remove_file(&target)?;
+                }
+                fs::rename(&source, &target)
+            }).map_err(|e| format!("Impossible d'installer {}: {}", name, e))?;
+        }
+        Ok(())
+    })();
+
+    if let Err(error) = commit_result {
+        let restore_result = restore_directory(&destination, &backup);
+        let _ = clear_path(&staging);
+        return match restore_result {
+            Ok(()) => Err(format!("Export annulé et sauvegarde restaurée: {}", error)),
+            Err(restore_error) => Err(format!("Échec de l'export et de la restauration: {}; {}", error, restore_error)),
+        };
+    }
+
+    let _ = clear_path(&staging);
+    let total_files = new_manifest.len() as u64;
+    let total_bytes = request.playlist_data.len() as u64 + entries.iter().map(|entry| entry.size).sum::<u64>();
+    let playlist_path = destination.join("playlist.bin");
 
     Ok(WorkspaceTransferResult {
         root: destination.to_string_lossy().to_string(),
@@ -927,11 +1209,11 @@ fn copy_plan_to_dir(app: &AppHandle, phase: &str, entries: &[CopyPlanEntry], des
 
 /// Read a playlist bin file
 #[tauri::command]
-fn read_playlist_file(path: &str) -> Result<PlaylistFileResult, String> {
-    let file_path = Path::new(path);
-    
-    let data = fs::read(file_path)
+fn read_playlist_file(app: AppHandle, path: &str) -> Result<PlaylistFileResult, String> {
+    let file_path = ensure_workspace_file(&app, path, Some("playlist.bin"))?;
+    let data = fs::read(&file_path)
         .map_err(|e| format!("Failed to read file: {}", e))?;
+    validate_playlist_bytes(&data)?;
     
     // Get the directory containing the playlist file as base path
     let base_path = file_path
@@ -944,10 +1226,11 @@ fn read_playlist_file(path: &str) -> Result<PlaylistFileResult, String> {
 
 /// Return the subset of paths that do not exist on disk
 #[tauri::command]
-fn find_missing_paths(paths: Vec<String>) -> Vec<String> {
+fn find_missing_paths(app: AppHandle, paths: Vec<String>) -> Vec<String> {
+    let root = workspace_root(&app).ok();
     paths
         .into_iter()
-        .filter(|path| !Path::new(path).exists())
+        .filter(|path| root.as_ref().map(|root| ensure_path_within(root, Path::new(path), "Asset").is_err()).unwrap_or(true))
         .collect()
 }
 
@@ -1046,8 +1329,12 @@ fn scan_audio_import_files(source_paths: Vec<String>) -> Result<Vec<AudioImportC
         .into_iter()
         .map(|source_path| {
             let path = PathBuf::from(&source_path);
-            if !path.is_file() || !is_mp3_file(&path) {
+            let metadata = fs::symlink_metadata(&path).map_err(|e| format!("Fichier audio inaccessible: {}", e))?;
+            if metadata.file_type().is_symlink() || !metadata.is_file() || !is_mp3_file(&path) {
                 return Err(format!("Le fichier audio n'est pas un MP3 valide: {}", path.display()));
+            }
+            if metadata.len() > MAX_ASSET_BYTES {
+                return Err(format!("Le fichier audio est trop volumineux: {}", path.display()));
             }
 
             let (tag_title, image_data) = read_audio_metadata(&path);
@@ -1080,11 +1367,23 @@ fn copy_file_to_workspace(
     ensure_dir(&root)?;
 
     let source = PathBuf::from(&source_path);
+    let source_metadata = fs::symlink_metadata(&source)
+        .map_err(|e| format!("Source file inaccessible: {}", e))?;
+    if source_metadata.file_type().is_symlink() || !source_metadata.is_file() {
+        return Err(format!("La source doit être un fichier régulier: {}", source.display()));
+    }
+    if source_metadata.len() > MAX_ASSET_BYTES {
+        return Err(format!("Source trop volumineuse: {}", source.display()));
+    }
     if !source.exists() {
         return Err(format!("Source file does not exist: {}", source.display()));
     }
 
+    safe_file_name(&file_name)?;
     let destination = root.join(file_name);
+    if destination.exists() && fs::symlink_metadata(&destination).map_err(|e| e.to_string())?.file_type().is_symlink() {
+        return Err("La destination est un lien symbolique ou une jonction.".to_string());
+    }
     if let Some(parent) = destination.parent() {
         ensure_dir(parent)?;
     }
@@ -1104,7 +1403,14 @@ fn write_image_to_workspace(
     let root = workspace_root(&app)?;
     ensure_dir(&root)?;
 
+    safe_file_name(&file_name)?;
+    if data.len() as u64 > MAX_ASSET_BYTES {
+        return Err("Image trop volumineuse.".to_string());
+    }
     let destination = root.join(file_name);
+    if destination.exists() && fs::symlink_metadata(&destination).map_err(|e| e.to_string())?.file_type().is_symlink() {
+        return Err("La destination est un lien symbolique ou une jonction.".to_string());
+    }
     if let Some(parent) = destination.parent() {
         ensure_dir(parent)?;
     }
@@ -1136,11 +1442,12 @@ async fn import_workspace(app: AppHandle, source_dir: String) -> Result<Workspac
 fn get_export_capacity(app: AppHandle, request: ExportCapacityRequest) -> Result<ExportCapacity, String> {
     let destination = PathBuf::from(&request.destination_dir);
     ensure_dir(&destination)?;
+    let destination = canonical_directory(&destination, "Destination d'export")?;
+    destination_is_merlin(&destination)?;
 
     let workspace = workspace_root(&app)?;
     let required_bytes = required_export_bytes(&workspace, request.playlist_size, request.asset_paths)?;
-    let available_bytes = available_bytes(&destination)?
-        .saturating_add(reclaimable_export_bytes(&destination)?);
+    let available_bytes = available_bytes(&destination)?;
 
     Ok(ExportCapacity {
         required_bytes,
@@ -1161,34 +1468,53 @@ mod tests {
         std::env::temp_dir().join(format!("merlin-export-test-{}-{}", std::process::id(), suffix))
     }
 
+    fn record(id: u16, parent_id: u16, item_type: u16, uuid: &str, title: &str) -> Vec<u8> {
+        let mut bytes = vec![0_u8; 152];
+        bytes[0..2].copy_from_slice(&id.to_le_bytes());
+        bytes[2..4].copy_from_slice(&parent_id.to_le_bytes());
+        bytes[10..12].copy_from_slice(&item_type.to_le_bytes());
+        bytes[20] = uuid.len() as u8;
+        bytes[21..21 + uuid.len()].copy_from_slice(uuid.as_bytes());
+        bytes[85] = title.len() as u8;
+        bytes[86..86 + title.len()].copy_from_slice(title.as_bytes());
+        bytes
+    }
+
     #[test]
-    fn clear_previous_export_content_only_removes_previous_export_files_at_root() {
+    fn safe_file_names_reject_traversal_and_reserved_names() {
+        assert!(safe_file_name("track.mp3").is_ok());
+        assert!(safe_file_name("../track.mp3").is_err());
+        assert!(safe_file_name("C:\\track.mp3").is_err());
+        assert!(safe_file_name("CON").is_err());
+    }
+
+    #[test]
+    fn playlist_validation_accepts_original_shape_and_rejects_cycles() {
+        let root = record(1, 0, 1, "", "Root");
+        let song = record(2, 1, 4, "123e4567-e89b-12d3-a456-426614174000", "Song");
+        let mut valid = root.clone();
+        valid.extend(song);
+        assert!(validate_playlist_bytes(&valid).is_ok());
+
+        let mut cycle = record(1, 0, 1, "", "Root");
+        cycle.extend(record(2, 3, 2, "123e4567-e89b-12d3-a456-426614174001", "Folder"));
+        cycle.extend(record(3, 2, 4, "123e4567-e89b-12d3-a456-426614174000", "Song"));
+        assert!(validate_playlist_bytes(&cycle).is_err());
+    }
+
+    #[test]
+    fn backup_restore_preserves_unknown_files() {
         let temp_dir = unique_temp_dir();
         fs::create_dir_all(&temp_dir).expect("create temp dir");
 
-        let playlist = temp_dir.join("playlist.bin");
-        let song = temp_dir.join("track.mp3");
-        let image = temp_dir.join("cover.jpg");
-        let note = temp_dir.join("notes.txt");
-        let nested_dir = temp_dir.join("nested");
-        let nested_image = nested_dir.join("nested-cover.jpg");
-
-        fs::write(&playlist, vec![0_u8; 11]).expect("write playlist");
-        fs::write(&song, vec![0_u8; 17]).expect("write song");
-        fs::write(&image, vec![0_u8; 23]).expect("write image");
-        fs::write(&note, b"keep me").expect("write note");
-        fs::create_dir_all(&nested_dir).expect("create nested dir");
-        fs::write(&nested_image, vec![0_u8; 31]).expect("write nested image");
-
-        let removed_bytes = clear_previous_export_content(&temp_dir).expect("clear previous export content");
-        assert_eq!(removed_bytes, 11 + 17 + 23);
-        assert!(!playlist.exists());
-        assert!(!song.exists());
-        assert!(!image.exists());
-        assert!(note.exists());
-        assert!(nested_image.exists());
+        fs::write(temp_dir.join("notes.txt"), b"keep me").expect("write note");
+        let backup = backup_directory(&temp_dir).expect("create backup");
+        fs::write(temp_dir.join("notes.txt"), b"changed").expect("change note");
+        restore_directory(&temp_dir, &backup).expect("restore backup");
+        assert_eq!(fs::read(temp_dir.join("notes.txt")).expect("read note"), b"keep me");
 
         fs::remove_dir_all(&temp_dir).expect("remove temp dir");
+        fs::remove_dir_all(backup).expect("remove backup");
     }
 }
 
@@ -1199,55 +1525,35 @@ async fn export_workspace(app: AppHandle, request: ExportWorkspaceRequest) -> Re
         .map_err(|e| format!("Export worker task failed: {}", e))?
 }
 
-/// Write a playlist bin file
-#[tauri::command]
-fn write_playlist_file(path: &str, data: Vec<u8>) -> Result<(), String> {
-    if let Some(parent) = Path::new(path).parent() {
-        ensure_dir(parent)?;
-    }
-
-    fs::write(path, data)
-        .map_err(|e| format!("Failed to write file: {}", e))
-}
-
 #[tauri::command]
 fn write_workspace_playlist(app: AppHandle, data: Vec<u8>) -> Result<String, String> {
     let root = workspace_root(&app)?;
     ensure_dir(&root)?;
 
     let playlist_path = root.join("playlist.bin");
-    fs::write(&playlist_path, data)
-        .map_err(|e| format!("Failed to write workspace playlist.bin: {}", e))?;
+    validate_playlist_bytes(&data)?;
+    write_atomic(&playlist_path, &data)?;
 
     Ok(playlist_path.to_string_lossy().to_string())
 }
 
 /// Read an asset file (image or audio)
 #[tauri::command]
-fn read_asset_file(path: &str) -> Result<Vec<u8>, String> {
-    fs::read(path)
-        .map_err(|e| format!("Failed to read asset: {}", e))
-}
-
-/// Write an asset file
-#[tauri::command]
-fn write_asset_file(path: &str, data: Vec<u8>) -> Result<(), String> {
-    // Create parent directories if they don't exist
-    if let Some(parent) = Path::new(path).parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create directories: {}", e))?;
+fn read_asset_file(app: AppHandle, path: &str) -> Result<Vec<u8>, String> {
+    let file_path = ensure_workspace_file(&app, path, None)?;
+    let metadata = fs::metadata(&file_path).map_err(|e| format!("Failed to read asset metadata: {}", e))?;
+    if metadata.len() > MAX_ASSET_BYTES {
+        return Err("Asset trop volumineux.".to_string());
     }
-    
-    fs::write(path, data)
-        .map_err(|e| format!("Failed to write asset: {}", e))
+    fs::read(&file_path)
+        .map_err(|e| format!("Failed to read asset: {}", e))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_fs::init())
-        .plugin(tauri_plugin_opener::init())
+
         .invoke_handler(tauri::generate_handler![
             read_playlist_file,
             find_missing_paths,
@@ -1261,10 +1567,8 @@ pub fn run() {
             import_workspace,
             export_workspace,
             get_export_capacity,
-            write_playlist_file,
             write_workspace_playlist,
-            read_asset_file,
-            write_asset_file
+            read_asset_file
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

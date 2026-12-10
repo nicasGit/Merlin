@@ -79,6 +79,14 @@ export class PlaylistService {
    * Parse a binary playlist file
    */
   parsePlaylistBin(buffer: ArrayBuffer, basePath: string): PlaylistItem[] {
+    if (buffer.byteLength === 0 || buffer.byteLength % this.ITEM_SIZE !== 0) {
+      throw new RangeError(`Invalid playlist.bin size: ${buffer.byteLength} byte(s)`);
+    }
+    const itemCount = buffer.byteLength / this.ITEM_SIZE;
+    if (itemCount > 65535) {
+      throw new RangeError(`Too many playlist items: ${itemCount}`);
+    }
+
     const items: PlaylistItem[] = [];
     const view = new DataView(buffer);
     let offset = 0;
@@ -115,7 +123,7 @@ export class PlaylistService {
         throw new RangeError(`Invalid UUID length ${uuidLength} at record offset ${offset}`);
       }
       const uuidBytes = new Uint8Array(buffer, offset + PlaylistService.UUID_DATA_OFFSET, uuidLength);
-      item.uuid = new TextDecoder().decode(uuidBytes);
+      item.uuid = new TextDecoder('utf-8', { fatal: true }).decode(uuidBytes);
 
       // Read Title (1 byte length + 66 bytes data) - starts at offset + 85
       const titleLength = view.getUint8(offset + PlaylistService.TITLE_LENGTH_OFFSET);
@@ -123,7 +131,18 @@ export class PlaylistService {
         throw new RangeError(`Invalid title length ${titleLength} at record offset ${offset}`);
       }
       const titleBytes = new Uint8Array(buffer, offset + PlaylistService.TITLE_DATA_OFFSET, titleLength);
-      item.title = new TextDecoder().decode(titleBytes);
+      item.title = new TextDecoder('utf-8', { fatal: true }).decode(titleBytes);
+
+      if (![PlaylistItemType.Root, PlaylistItemType.Folder, PlaylistItemType.Song, PlaylistItemType.Favorite, PlaylistItemType.SongWithImage].includes(item.type)) {
+        throw new RangeError(`Invalid Merlin item type ${item.type} at record offset ${offset}`);
+      }
+      if (item.type === PlaylistItemType.Root) {
+        if (item.id !== 1 || item.parent_id !== 0 || item.uuid.length !== 0) {
+          throw new RangeError(`Invalid Merlin root at record offset ${offset}`);
+        }
+      } else if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu.test(item.uuid)) {
+        throw new RangeError(`Invalid UUID at record offset ${offset}`);
+      }
 
       // Set image and sound paths based on type
       if (item.type !== PlaylistItemType.Root) {
@@ -147,12 +166,7 @@ export class PlaylistService {
       offset += this.ITEM_SIZE;
     }
 
-    if (offset !== buffer.byteLength) {
-      const remainingBytes = buffer.byteLength - offset;
-      throw new RangeError(
-        `Invalid playlist.bin size: trailing ${remainingBytes} byte(s) after ${items.length} item(s)`
-      );
-    }
+    this.validatePlaylistReferences(items);
 
     this.log('parsePlaylistBin:complete', {
       itemCount: items.length,
@@ -160,6 +174,30 @@ export class PlaylistService {
     });
 
     return items;
+  }
+
+  private validatePlaylistReferences(items: PlaylistItem[]): void {
+    const byId = new Map<number, PlaylistItem>();
+    for (const item of items) {
+      if (byId.has(item.id)) {
+        throw new RangeError(`Duplicate playlist item id ${item.id}`);
+      }
+      byId.set(item.id, item);
+    }
+
+    for (const item of items) {
+      if (item.parent_id !== 0 && !byId.has(item.parent_id)) {
+        throw new RangeError(`Missing parent ${item.parent_id} for item ${item.id}`);
+      }
+      const seen = new Set<number>();
+      let current: PlaylistItem | undefined = item;
+      while (current && current.parent_id !== 0) {
+        if (!seen.add(current.id)) {
+          throw new RangeError(`Cycle detected at playlist item ${item.id}`);
+        }
+        current = byId.get(current.parent_id);
+      }
+    }
   }
 
   /**
@@ -255,6 +293,24 @@ export class PlaylistService {
    * Export items to binary format
    */
   exportToBinary(items: PlaylistItem[]): ArrayBuffer {
+    if (items.length === 0 || items.length > 65535) {
+      throw new RangeError(`Invalid playlist item count: ${items.length}`);
+    }
+    this.validatePlaylistReferences(items);
+    for (const item of items) {
+      for (const value of [item.id, item.parent_id, item.order, item.nb_children, item.fav_order, item.type, item.limit_time, item.add_time]) {
+        if (!Number.isSafeInteger(value) || value < 0 || value > 0xffffffff) {
+          throw new RangeError(`Playlist numeric field is out of range for item ${item.id}`);
+        }
+      }
+      if (item.id > 0xffff || item.parent_id > 0xffff || item.order > 0xffff || item.nb_children > 0xffff || item.fav_order > 0xffff || item.type > 0xffff) {
+        throw new RangeError(`Playlist 16-bit field is out of range for item ${item.id}`);
+      }
+      if (new TextEncoder().encode(item.uuid).length > PlaylistService.UUID_MAX_BYTES) {
+        throw new RangeError(`UUID is too long for item ${item.id}`);
+      }
+    }
+
     const buffer = new ArrayBuffer(items.length * this.ITEM_SIZE);
     const view = new DataView(buffer);
     const uint8 = new Uint8Array(buffer);
