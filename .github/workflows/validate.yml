@@ -1,0 +1,68 @@
+name: Validate Merlin
+
+on:
+  push:
+    branches: [develop]
+  pull_request:
+    branches: [develop]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: 20.18.1
+  RUST_VERSION: 1.82.0
+
+jobs:
+  frontend:
+    name: Angular validation
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: npm test -- --no-progress
+      - run: npm audit --audit-level=moderate
+
+  rust:
+    name: Rust validation
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install "${RUST_VERSION}" --profile minimal --component rustfmt,clippy
+      - run: cargo +"${RUST_VERSION}" fmt --manifest-path src-tauri/Cargo.toml --all -- --check
+      - run: cargo +"${RUST_VERSION}" test --manifest-path src-tauri/Cargo.toml
+      - run: cargo +"${RUST_VERSION}" clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+      - name: Install pinned cargo-audit
+        run: cargo +"${RUST_VERSION}" install cargo-audit --version 0.21.2 --locked
+      - run: cargo +"${RUST_VERSION}" audit --file src-tauri/Cargo.lock
+
+  tauri:
+    name: Tauri compile smoke test
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - name: Install Linux WebKit build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+      - run: npm ci
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install "${RUST_VERSION}" --profile minimal
+      - run: npm run tauri build -- --debug --no-bundle

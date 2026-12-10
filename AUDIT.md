@@ -82,3 +82,15 @@ Correction proposée : plafonner taille MP3/image/playlist, dimensions image et 
 ## Verdict
 
 La base est exploitable pour un prototype hors ligne, mais la distribution ne doit pas être publiée avant de traiter A1–A5, de réduire A6, et de compléter l’audit Rust. L’intégrité de `playlist.bin` et la non-destruction des cartes SD sont les critères de sortie prioritaires.
+## Complément V0.3 — validation technique
+
+- Les dimensions sont contrôlées avant décodage (`8192 × 8192` par axe et `16 777 216` pixels maximum). La taille binaire reste plafonnée à 512 MiB ; les données ID3 incorporant une image passent par le même contrôle.
+- L’espace requis inclut les fichiers à exporter et la copie complète de la destination nécessaire à la restauration. Les liens symboliques/jonctions font échouer le calcul plutôt que d’être suivis.
+- Un journal de reprise est écrit avant la première modification de la destination. Au prochain démarrage, la destination est restaurée depuis la sauvegarde si le journal est encore présent. Les sauvegardes ne sont pas supprimées automatiquement.
+- Le staging est créé comme voisin de la destination : le renommage reste sur le même volume et convient aux cartes FAT32/exFAT. Les tailles d’assets et les noms sont bornés ; les limites FAT32 de fichier sont donc respectées par conception.
+- La configuration Windows choisit WebView2 `skip` pour éviter tout téléchargement au premier lancement. Le runtime WebView2 est un prérequis Windows 10/11 ; un runtime fixe embarqué n’est pas inclus dans V0.3.
+- Les actions GitHub sont épinglées sur des SHA complets et les workflows n’ont que `contents: read`. Les artefacts sont conservés temporairement dans Actions, sans création de release.
+
+## Risques résiduels V0.3
+
+Les tests Rust et les compilations Tauri n’ont pas été exécutés localement car Rust/Cargo n’est pas installé dans l’environnement courant. La CI doit donc être exécutée et examinée avant de considérer la matrice multiplateforme validée. La sauvegarde complète consomme temporairement un espace supplémentaire égal à la taille de la destination. La signature Authenticode, la signature Developer ID et la notarisation macOS restent à fournir par une chaîne de publication contrôlée.

@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use image::codecs::jpeg::JpegEncoder;
@@ -208,7 +208,16 @@ fn collect_audio_album_imports(path: &Path, imports: &mut Vec<AudioImportCandida
 fn encode_image_as_jpg(source: &Path, destination: &Path, resize_to_thumbnail: bool) -> Result<u64, String> {
     let reader = ImageReader::open(source)
         .map_err(|e| format!("Failed to open image {}: {}", source.display(), e))?;
-    let mut decoded = reader
+    let reader = reader
+        .with_guessed_format()
+        .map_err(|e| format!("Failed to detect image format for {}: {}", source.display(), e))?;
+    let (width, height) = reader
+        .into_dimensions()
+        .map_err(|e| format!("Failed to inspect image dimensions {}: {}", source.display(), e))?;
+    validate_image_dimensions(width, height)?;
+
+    let mut decoded = ImageReader::open(source)
+        .map_err(|e| format!("Failed to open image {}: {}", source.display(), e))?
         .with_guessed_format()
         .map_err(|e| format!("Failed to detect image format for {}: {}", source.display(), e))?
         .decode()
@@ -233,7 +242,18 @@ fn encode_image_as_jpg(source: &Path, destination: &Path, resize_to_thumbnail: b
 }
 
 fn encode_image_data_as_jpg(data: &[u8], destination: &Path, resize_to_thumbnail: bool) -> Result<u64, String> {
-    let mut decoded = image::load_from_memory(data)
+    let reader = ImageReader::new(Cursor::new(data))
+        .with_guessed_format()
+        .map_err(|e| format!("Failed to detect embedded image format: {}", e))?;
+    let (width, height) = reader
+        .into_dimensions()
+        .map_err(|e| format!("Failed to inspect embedded image dimensions: {}", e))?;
+    validate_image_dimensions(width, height)?;
+
+    let mut decoded = ImageReader::new(Cursor::new(data))
+        .with_guessed_format()
+        .map_err(|e| format!("Failed to detect embedded image format: {}", e))?
+        .decode()
         .map_err(|e| format!("Failed to decode embedded image: {}", e))?;
 
     if resize_to_thumbnail {
@@ -329,6 +349,13 @@ struct ExportCapacityRequest {
     asset_paths: Vec<String>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ExportRecoveryJournal {
+    destination: String,
+    backup: String,
+    staging: String,
+}
+
 #[derive(Serialize)]
 struct ExportCapacity {
     required_bytes: u64,
@@ -346,12 +373,16 @@ const WORKSPACE_DIR_NAME: &str = "import";
 const TEMP_WORKSPACE_DIR_NAME: &str = "import.tmp";
 const WORKSPACE_PROGRESS_EVENT: &str = "workspace-progress";
 const MANIFEST_FILE_NAME: &str = ".merlin-manifest.json";
+const EXPORT_RECOVERY_JOURNAL_NAME: &str = ".merlin-export-recovery.json";
 const MAX_PLAYLIST_BYTES: usize = 152 * 65_535;
 const MAX_ASSET_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_IMAGE_DIMENSION: u32 = 8_192;
+const MAX_IMAGE_PIXELS: u64 = 16 * 1024 * 1024;
 
 fn safe_file_name(file_name: &str) -> Result<(), String> {
     let path = Path::new(file_name);
     if file_name.trim().is_empty()
+        || file_name.len() > 255
         || path.components().count() != 1
         || path.file_name().and_then(|name| name.to_str()) != Some(file_name)
         || file_name == "."
@@ -370,6 +401,25 @@ fn safe_file_name(file_name: &str) -> Result<(), String> {
         return Err(format!("Nom de fichier réservé: {}", file_name));
     }
 
+    Ok(())
+}
+
+fn validate_image_dimensions(width: u32, height: u32) -> Result<(), String> {
+    let pixels = u64::from(width)
+        .checked_mul(u64::from(height))
+        .ok_or_else(|| "Dimensions d'image impossibles.".to_string())?;
+    if width == 0 || height == 0 || width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION {
+        return Err(format!(
+            "Dimensions d'image excessives ({}x{}, maximum {}x{}).",
+            width, height, MAX_IMAGE_DIMENSION, MAX_IMAGE_DIMENSION
+        ));
+    }
+    if pixels > MAX_IMAGE_PIXELS {
+        return Err(format!(
+            "Image trop grande à décoder ({} pixels, maximum {}).",
+            pixels, MAX_IMAGE_PIXELS
+        ));
+    }
     Ok(())
 }
 
@@ -689,13 +739,35 @@ fn export_entries(workspace: &Path, asset_paths: Vec<String>) -> Result<Vec<Copy
 }
 
 fn required_export_bytes(workspace: &Path, playlist_size: u64, asset_paths: Vec<String>) -> Result<u64, String> {
-    Ok(
-        playlist_size
-            + export_entries(workspace, asset_paths)?
+    playlist_size
+        .checked_add(
+            export_entries(workspace, asset_paths)?
                 .iter()
-                .map(|entry| entry.size)
-                .sum::<u64>(),
-    )
+                .try_fold(0_u64, |total, entry| total.checked_add(entry.size))
+                .ok_or_else(|| "Taille d'export excessive.".to_string())?,
+        )
+        .ok_or_else(|| "Taille d'export excessive.".to_string())
+}
+
+fn directory_bytes(path: &Path) -> Result<u64, String> {
+    let mut total = 0_u64;
+    for entry in fs::read_dir(path).map_err(|e| format!("Impossible de lire {}: {}", path.display(), e))? {
+        let entry = entry.map_err(|e| format!("Entrée illisible: {}", e))?;
+        let entry_path = entry.path();
+        let file_type = entry.file_type().map_err(|e| format!("Type illisible: {}", e))?;
+        if file_type.is_symlink() {
+            return Err(format!("Lien symbolique ou jonction interdit: {}", entry_path.display()));
+        }
+        let size = if file_type.is_dir() {
+            directory_bytes(&entry_path)?
+        } else if file_type.is_file() {
+            entry.metadata().map_err(|e| format!("Métadonnées illisibles: {}", e))?.len()
+        } else {
+            0
+        };
+        total = total.checked_add(size).ok_or_else(|| "Taille de sauvegarde excessive.".to_string())?;
+    }
+    Ok(total)
 }
 
 fn manifest_path(destination: &Path) -> PathBuf {
@@ -723,7 +795,10 @@ fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
     let file_name = path.file_name().ok_or_else(|| format!("Chemin sans nom: {}", path.display()))?;
     let temporary = parent.join(format!(".{}.tmp-{}", file_name.to_string_lossy(), suffix));
     fs::write(&temporary, data).map_err(|e| format!("Écriture temporaire impossible: {}", e))?;
-    let result = fs::rename(&temporary, path).or_else(|_| {
+    let result = fs::File::open(&temporary)
+        .and_then(|file| file.sync_all())
+        .and_then(|_| fs::rename(&temporary, path))
+        .or_else(|_| {
         if path.exists() {
             fs::remove_file(path)?;
         }
@@ -770,6 +845,49 @@ fn backup_directory(destination: &Path) -> Result<PathBuf, String> {
 fn restore_directory(destination: &Path, backup: &Path) -> Result<(), String> {
     clear_path(destination)?;
     copy_directory_recursive(backup, destination)
+}
+
+fn export_recovery_journal_path(app: &AppHandle) -> Result<PathBuf, String> {
+    app.path()
+        .app_local_data_dir()
+        .map(|directory| directory.join(EXPORT_RECOVERY_JOURNAL_NAME))
+        .map_err(|e| format!("Impossible de déterminer le dossier de reprise: {}", e))
+}
+
+fn recover_pending_export(app: &AppHandle) -> Result<(), String> {
+    let journal_path = export_recovery_journal_path(app)?;
+    if !journal_path.exists() {
+        return Ok(());
+    }
+
+    let data = fs::read(&journal_path)
+        .map_err(|e| format!("Journal de reprise illisible: {}", e))?;
+    let journal: ExportRecoveryJournal = serde_json::from_slice(&data)
+        .map_err(|e| format!("Journal de reprise invalide: {}", e))?;
+    let destination = canonical_directory(Path::new(&journal.destination), "Destination de reprise")?;
+    let backup = canonical_directory(Path::new(&journal.backup), "Sauvegarde de reprise")?;
+    let staging = PathBuf::from(&journal.staging);
+    let destination_parent = destination.parent().ok_or_else(|| "Destination sans parent.".to_string())?;
+    if backup.parent() != Some(destination_parent) || staging.parent() != Some(destination_parent) {
+        return Err("Journal de reprise hors du voisinage de la destination.".to_string());
+    }
+    if !backup.is_dir() {
+        return Err("Sauvegarde de reprise absente.".to_string());
+    }
+
+    restore_directory(&destination, &backup)?;
+    clear_path(&staging)?;
+    fs::remove_file(&journal_path)
+        .map_err(|e| format!("Impossible de supprimer le journal de reprise: {}", e))?;
+    Ok(())
+}
+
+fn write_export_recovery_journal(app: &AppHandle, journal: &ExportRecoveryJournal) -> Result<PathBuf, String> {
+    let path = export_recovery_journal_path(app)?;
+    let data = serde_json::to_vec_pretty(journal)
+        .map_err(|e| format!("Journal de reprise impossible à créer: {}", e))?;
+    write_atomic(&path, &data)?;
+    Ok(path)
 }
 
 fn destination_is_merlin(destination: &Path) -> Result<(), String> {
@@ -982,6 +1100,7 @@ fn perform_import_workspace(app: AppHandle, source_dir: String) -> Result<Worksp
 }
 
 fn perform_export_workspace(app: AppHandle, request: ExportWorkspaceRequest) -> Result<WorkspaceTransferResult, String> {
+    recover_pending_export(&app)?;
     let workspace = workspace_root(&app)?;
     let destination_input = PathBuf::from(&request.destination_dir);
     ensure_dir(&destination_input)?;
@@ -990,11 +1109,15 @@ fn perform_export_workspace(app: AppHandle, request: ExportWorkspaceRequest) -> 
     validate_playlist_bytes(&request.playlist_data)?;
 
     let required_bytes = required_export_bytes(&workspace, request.playlist_data.len() as u64, request.asset_paths.clone())?;
+    let existing_destination_bytes = directory_bytes(&destination)?;
+    let required_with_backup = required_bytes
+        .checked_add(existing_destination_bytes)
+        .ok_or_else(|| "Taille d'export et de sauvegarde excessive.".to_string())?;
     let available_before_cleanup = available_bytes(&destination)?;
-    if available_before_cleanup < required_bytes {
+    if available_before_cleanup < required_with_backup {
         return Err(format!(
-            "Espace insuffisant sur le volume de destination (requis: {} octets, disponible: {} octets).",
-            required_bytes,
+            "Espace insuffisant pour l'export et la sauvegarde (requis: {} octets, disponible: {} octets).",
+            required_with_backup,
             available_before_cleanup
         ));
     }
@@ -1022,6 +1145,19 @@ fn perform_export_workspace(app: AppHandle, request: ExportWorkspaceRequest) -> 
     }
 
     let backup = backup_directory(&destination)?;
+    let journal = ExportRecoveryJournal {
+        destination: destination.to_string_lossy().to_string(),
+        backup: backup.to_string_lossy().to_string(),
+        staging: staging.to_string_lossy().to_string(),
+    };
+    let journal_path = match write_export_recovery_journal(&app, &journal) {
+        Ok(path) => path,
+        Err(error) => {
+            let _ = clear_path(&staging);
+            let _ = clear_path(&backup);
+            return Err(error);
+        }
+    };
     let new_manifest = read_manifest(&staging)?;
     let commit_result = (|| -> Result<(), String> {
         for old_name in &old_manifest {
@@ -1053,6 +1189,7 @@ fn perform_export_workspace(app: AppHandle, request: ExportWorkspaceRequest) -> 
     if let Err(error) = commit_result {
         let restore_result = restore_directory(&destination, &backup);
         let _ = clear_path(&staging);
+        let _ = fs::remove_file(&journal_path);
         return match restore_result {
             Ok(()) => Err(format!("Export annulé et sauvegarde restaurée: {}", error)),
             Err(restore_error) => Err(format!("Échec de l'export et de la restauration: {}; {}", error, restore_error)),
@@ -1060,6 +1197,8 @@ fn perform_export_workspace(app: AppHandle, request: ExportWorkspaceRequest) -> 
     }
 
     let _ = clear_path(&staging);
+    fs::remove_file(&journal_path)
+        .map_err(|e| format!("Export terminé mais journal de reprise impossible à supprimer: {}", e))?;
     let total_files = new_manifest.len() as u64;
     let total_bytes = request.playlist_data.len() as u64 + entries.iter().map(|entry| entry.size).sum::<u64>();
     let playlist_path = destination.join("playlist.bin");
@@ -1236,6 +1375,7 @@ fn find_missing_paths(app: AppHandle, paths: Vec<String>) -> Vec<String> {
 
 #[tauri::command]
 fn get_workspace_status(app: AppHandle) -> Result<WorkspaceStatus, String> {
+    recover_pending_export(&app)?;
     let root = workspace_root(&app)?;
     let temp_root = workspace_temp_root(&app)?;
     let exists = root.exists();
@@ -1263,6 +1403,7 @@ fn get_workspace_status(app: AppHandle) -> Result<WorkspaceStatus, String> {
 
 #[tauri::command]
 fn reopen_workspace(app: AppHandle) -> Result<WorkspaceOpenResult, String> {
+    recover_pending_export(&app)?;
     let root = workspace_root(&app)?;
     let playlist_path = root.join("playlist.bin");
 
@@ -1440,13 +1581,16 @@ async fn import_workspace(app: AppHandle, source_dir: String) -> Result<Workspac
 
 #[tauri::command]
 fn get_export_capacity(app: AppHandle, request: ExportCapacityRequest) -> Result<ExportCapacity, String> {
+    recover_pending_export(&app)?;
     let destination = PathBuf::from(&request.destination_dir);
     ensure_dir(&destination)?;
     let destination = canonical_directory(&destination, "Destination d'export")?;
     destination_is_merlin(&destination)?;
 
     let workspace = workspace_root(&app)?;
-    let required_bytes = required_export_bytes(&workspace, request.playlist_size, request.asset_paths)?;
+    let required_bytes = required_export_bytes(&workspace, request.playlist_size, request.asset_paths)?
+        .checked_add(directory_bytes(&destination)?)
+        .ok_or_else(|| "Taille d'export et de sauvegarde excessive.".to_string())?;
     let available_bytes = available_bytes(&destination)?;
 
     Ok(ExportCapacity {
@@ -1486,6 +1630,14 @@ mod tests {
         assert!(safe_file_name("../track.mp3").is_err());
         assert!(safe_file_name("C:\\track.mp3").is_err());
         assert!(safe_file_name("CON").is_err());
+    }
+
+    #[test]
+    fn image_dimensions_are_bounded_before_decode() {
+        assert!(validate_image_dimensions(4096, 4096).is_ok());
+        assert!(validate_image_dimensions(8193, 1).is_err());
+        assert!(validate_image_dimensions(4096, 4097).is_err());
+        assert!(validate_image_dimensions(0, 1).is_err());
     }
 
     #[test]

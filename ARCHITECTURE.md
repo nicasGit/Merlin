@@ -9,7 +9,7 @@ Angular 17 / TypeScript
   composants UI + PlaylistService + FileService
               │ invoke / events
 Tauri 2
-  dialog / fs / opener plugins + capability default
+  dialog plugin + minimal capability
               │ commandes Rust
 Rust
   import/export, images, ID3, espace de travail local
@@ -31,9 +31,9 @@ Le frontend est embarqué dans le bundle Tauri (`dist/merlinjailbreak/browser`).
 
 [src-tauri/src/lib.rs](./src-tauri/src/lib.rs) expose notamment :
 
-- `read_playlist_file`, `write_playlist_file`, `write_workspace_playlist` ;
+- `read_playlist_file`, `write_workspace_playlist` ;
 - `import_workspace`, `export_workspace`, `get_export_capacity` ;
-- `read_asset_file`, `write_asset_file`, `copy_file_to_workspace`, `write_image_to_workspace` ;
+- `read_asset_file`, `copy_file_to_workspace`, `write_image_to_workspace` ;
 - scan MP3/dossiers, recherche de chemins absents et reprise du workspace.
 
 L’import copie les extensions acceptées vers `import.tmp`, puis remplace l’ancien workspace par renommage. L’export écrit d’abord `playlist.bin`, supprime à la racine de destination les anciens fichiers portant certaines extensions, puis copie les assets. Cette séquence n’est pas encore atomique pour la carte SD.
@@ -57,3 +57,10 @@ Le frontend et le backend vérifient maintenant l’UTF-8, les UUID, les types c
 Le cœur Angular/Rust n’utilise pas HTTP, WebSocket, DNS, processus externes ou shell. `devUrl` (`http://localhost:1420`) sert uniquement au développement. En revanche [radio-france-downloader.js](./radio-france-downloader.js) charge JSZip depuis cdnjs et récupère des données depuis Radio France ; il doit rester documenté comme outil séparé, non inclus dans l’application hors ligne.
 
 Tauri fournit des bundles Windows et macOS. Le fichier de configuration vise toutes les cibles, mais ne définit pas encore de pipeline reproductible, de signature Windows, de notarisation macOS, ni de matrice explicite `x86_64` / `aarch64`.
+## V0.3 — validation technique et distribution
+
+Les images sont inspectées pour leurs dimensions et leur nombre de pixels avant tout décodage. Les noms de fichiers sont limités à 255 octets et les écritures temporaires sont synchronisées avant renommage, ce qui reste compatible avec les contraintes usuelles FAT32/exFAT. L’export refuse une capacité insuffisante en comptant la sortie et la sauvegarde.
+
+Les workflows [validate.yml](./.github/workflows/validate.yml) et [build.yml](./.github/workflows/build.yml) sont déclenchables sur `develop` et n’ouvrent aucune release publique. Ils utilisent `npm ci`, un toolchain Rust 1.82.0, des actions GitHub référencées par SHA, et publient uniquement des artefacts temporaires : exécutable Windows portable, archives macOS et `SHA256SUMS.txt`.
+
+Le portable Windows est construit sans installateur et utilise le mode WebView2 `skip` : Windows 10/11 doit donc déjà fournir le runtime WebView2. Un runtime fixe embarqué reste une option future, avec un surcoût d’environ 180 Mo. Les applications macOS sont produites non signées dans cette phase ; une signature Developer ID et une notarisation sont nécessaires avant distribution publique.
