@@ -19,7 +19,7 @@ jobs:
     name: Angular validation
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
@@ -35,12 +35,31 @@ jobs:
     name: Rust validation
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
           persist-credentials: false
       - name: Install pinned Rust toolchain
         run: rustup toolchain install "${RUST_VERSION}" --profile minimal --component rustfmt,clippy
-      - run: cargo +"${RUST_VERSION}" fmt --manifest-path src-tauri/Cargo.toml --all -- --check
+      - name: Check Rust formatting
+        id: fmt_check
+        continue-on-error: true
+        run: cargo +"${RUST_VERSION}" fmt --manifest-path src-tauri/Cargo.toml --all -- --check
+      - name: Capture rustfmt patch for diagnosis
+        if: steps.fmt_check.outcome == 'failure'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +"${RUST_VERSION}" fmt --manifest-path src-tauri/Cargo.toml --all
+          git diff --binary -- src-tauri > rustfmt.patch
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: steps.fmt_check.outcome == 'failure'
+        with:
+          name: rustfmt-patch
+          path: rustfmt.patch
+          if-no-files-found: error
+      - name: Fail on Rust formatting differences
+        if: steps.fmt_check.outcome == 'failure'
+        run: exit 1
       - run: cargo +"${RUST_VERSION}" test --manifest-path src-tauri/Cargo.toml
       - run: cargo +"${RUST_VERSION}" clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
       - name: Install pinned cargo-audit
@@ -51,7 +70,7 @@ jobs:
     name: Tauri compile smoke test
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
