@@ -42,6 +42,10 @@ Réalisé : bornage des chemins, rejet des liens et jonctions, export staging/sa
 Une version candidate doit être sans réseau au runtime, passer les tests de fixtures, ne disposer que des permissions nécessaires, ne jamais supprimer silencieusement un fichier utilisateur, et être signée/validée sur Windows et macOS Intel/ARM64. Toute publication vers `main` nécessite une validation explicite.
 ## État après V0.3
 
+Priorité révisée : valider d’abord `Merlin.app` sur macOS Sequoia 15, en versions
+Intel et Apple Silicon, avec accès contrôlé à des volumes amovibles. Windows reste
+secondaire jusqu’à la validation complète de la chaîne macOS.
+
 Réalisé dans le code : bornage des dimensions d’image avant décodage, calcul de capacité incluant la sauvegarde, écriture temporaire synchronisée, journal de reprise après interruption, et limites de noms compatibles avec FAT32/exFAT.
 
 Réalisé dans la chaîne : workflow de validation Angular/Rust/Tauri et workflow de compilation Windows x64, macOS Intel et macOS ARM64. Les artefacts attendus sont `Merlin-Windows-x64-portable.zip`, `Merlin-macOS-Intel.zip`, `Merlin-macOS-ARM64.zip` et `SHA256SUMS.txt`, déposés dans GitHub Actions sans release publique.

@@ -35,6 +35,9 @@
       "webviewInstallMode": {
         "type": "skip"
       }
+    },
+    "macOS": {
+      "minimumSystemVersion": "15.0"
     }
   }
 }

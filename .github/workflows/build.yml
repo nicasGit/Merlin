@@ -65,6 +65,19 @@ jobs:
           mkdir -p artifacts
           app_path=$(find "src-tauri/target/${{ matrix.target }}/release/bundle/macos" -maxdepth 1 -name '*.app' -print -quit)
           test -n "$app_path"
+          test -x "$app_path/Contents/MacOS/merlinjailbreak"
+          plutil -p "$app_path/Contents/Info.plist" | tee artifacts/Info.plist.txt
+          grep -F '15.0' artifacts/Info.plist.txt
+          file "$app_path/Contents/MacOS/merlinjailbreak"
+          arch_info=$(lipo -info "$app_path/Contents/MacOS/merlinjailbreak")
+          case "${{ matrix.target }}" in
+            x86_64-apple-darwin) echo "$arch_info" | grep -E 'x86_64|Intel' ;;
+            aarch64-apple-darwin) echo "$arch_info" | grep -E 'arm64|Apple' ;;
+          esac
+          open -n "$app_path"
+          sleep 5
+          pgrep -f "$app_path/Contents/MacOS/merlinjailbreak" >/dev/null
+          pkill -f "$app_path/Contents/MacOS/merlinjailbreak" || true
           ditto -c -k --sequesterRsrc --keepParent "$app_path" "artifacts/${{ matrix.artifact }}"
       - name: Generate artifact checksum
         shell: bash

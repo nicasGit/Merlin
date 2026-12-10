@@ -84,6 +84,11 @@ Correction proposée : plafonner taille MP3/image/playlist, dimensions image et 
 La base est exploitable pour un prototype hors ligne, mais la distribution ne doit pas être publiée avant de traiter A1–A5, de réduire A6, et de compléter l’audit Rust. L’intégrité de `playlist.bin` et la non-destruction des cartes SD sont les critères de sortie prioritaires.
 ## Complément V0.3 — validation technique
 
+La première plateforme de validation est macOS Sequoia 15. Les artefacts macOS
+ne sont pas considérés distribuables tant qu’ils n’ont pas été testés sur Sequoia
+Intel et Apple Silicon et qu’ils ne sont pas signés Developer ID puis notarizés.
+Le workflow ne désactive pas Gatekeeper et ne supprime pas l’attribut de quarantaine.
+
 - Les dimensions sont contrôlées avant décodage (`8192 × 8192` par axe et `16 777 216` pixels maximum). La taille binaire reste plafonnée à 512 MiB ; les données ID3 incorporant une image passent par le même contrôle.
 - L’espace requis inclut les fichiers à exporter et la copie complète de la destination nécessaire à la restauration. Les liens symboliques/jonctions font échouer le calcul plutôt que d’être suivis.
 - Un journal de reprise est écrit avant la première modification de la destination. Au prochain démarrage, la destination est restaurée depuis la sauvegarde si le journal est encore présent. Les sauvegardes ne sont pas supprimées automatiquement.

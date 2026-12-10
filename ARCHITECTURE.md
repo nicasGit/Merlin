@@ -59,6 +59,11 @@ Le cœur Angular/Rust n’utilise pas HTTP, WebSocket, DNS, processus externes o
 Tauri fournit des bundles Windows et macOS. Le fichier de configuration vise toutes les cibles, mais ne définit pas encore de pipeline reproductible, de signature Windows, de notarisation macOS, ni de matrice explicite `x86_64` / `aarch64`.
 ## V0.3 — validation technique et distribution
 
+La priorité de test V0.3 est macOS Sequoia 15. Les builds natifs macOS Intel et
+Apple Silicon produisent chacun une archive contenant `Merlin.app`; le workflow
+vérifie le bundle, l’architecture native, `LSMinimumSystemVersion` et un démarrage
+réel de l’application sur le runner macOS. Windows reste une cible secondaire.
+
 Les images sont inspectées pour leurs dimensions et leur nombre de pixels avant tout décodage. Les noms de fichiers sont limités à 255 octets et les écritures temporaires sont synchronisées avant renommage, ce qui reste compatible avec les contraintes usuelles FAT32/exFAT. L’export refuse une capacité insuffisante en comptant la sortie et la sauvegarde.
 
 Les workflows [validate.yml](./.github/workflows/validate.yml) et [build.yml](./.github/workflows/build.yml) sont déclenchables sur `develop` et n’ouvrent aucune release publique. Ils utilisent `npm ci`, un toolchain Rust 1.82.0, des actions GitHub référencées par SHA, et publient uniquement des artefacts temporaires : exécutable Windows portable, archives macOS et `SHA256SUMS.txt`.
