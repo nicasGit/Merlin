@@ -24,11 +24,11 @@ jobs:
             target: x86_64-pc-windows-msvc
             artifact: Merlin-Windows-x64-portable.zip
           - name: macOS Intel
-            runner: macos-13
+            runner: macos-15-intel
             target: x86_64-apple-darwin
             artifact: Merlin-macOS-Intel.zip
           - name: macOS Apple Silicon
-            runner: macos-14
+            runner: macos-15
             target: aarch64-apple-darwin
             artifact: Merlin-macOS-ARM64.zip
     runs-on: ${{ matrix.runner }}
