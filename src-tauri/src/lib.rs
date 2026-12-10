@@ -664,7 +664,7 @@ fn export_entries(workspace: &Path, asset_paths: Vec<String>) -> Result<Vec<Copy
     let mut entries = Vec::new();
 
     if workspace.exists() {
-        for entry in fs::read_dir(workspace)
+        for entry in fs::read_dir(&workspace)
             .map_err(|e| format!("Failed to read workspace {}: {}", workspace.display(), e))?
         {
             let entry = entry.map_err(|e| format!("Failed to inspect workspace entry: {}", e))?;
