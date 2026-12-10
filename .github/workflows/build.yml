@@ -19,18 +19,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: Windows x64 portable
-            runner: windows-2022
-            target: x86_64-pc-windows-msvc
-            artifact: Merlin-Windows-x64-portable.zip
           - name: macOS Intel
             runner: macos-15-intel
             target: x86_64-apple-darwin
             artifact: Merlin-macOS-Intel.zip
-          - name: macOS Apple Silicon
-            runner: macos-15
-            target: aarch64-apple-darwin
-            artifact: Merlin-macOS-ARM64.zip
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
@@ -48,17 +40,7 @@ jobs:
           rustup target add "${{ matrix.target }}" --toolchain "${RUST_VERSION}"
       - name: Build Tauri application
         run: npm run tauri build -- --target ${{ matrix.target }}
-      - name: Package Windows portable executable
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path artifacts | Out-Null
-          $exe = Get-ChildItem -Path "src-tauri/target/${{ matrix.target }}/release" -Filter *.exe | Where-Object { $_.Name -notmatch 'uninstall' } | Select-Object -First 1
-          if (-not $exe) { throw 'Tauri executable not found' }
-          Copy-Item $exe.FullName "artifacts/Merlin.exe"
-          Compress-Archive -Path "artifacts/Merlin.exe" -DestinationPath "artifacts/${{ matrix.artifact }}" -Force
       - name: Package macOS application
-        if: runner.os == 'macOS'
         shell: bash
         run: |
           set -euo pipefail
@@ -70,10 +52,7 @@ jobs:
           grep -F '15.0' artifacts/Info.plist.txt
           file "$app_path/Contents/MacOS/merlinjailbreak"
           arch_info=$(lipo -info "$app_path/Contents/MacOS/merlinjailbreak")
-          case "${{ matrix.target }}" in
-            x86_64-apple-darwin) echo "$arch_info" | grep -E 'x86_64|Intel' ;;
-            aarch64-apple-darwin) echo "$arch_info" | grep -E 'arm64|Apple' ;;
-          esac
+          echo "$arch_info" | grep -E 'x86_64|Intel'
           open -n "$app_path"
           sleep 5
           pgrep -f "$app_path/Contents/MacOS/merlinjailbreak" >/dev/null
